@@ -7,6 +7,7 @@ Run from the project root:  python3 -m unittest discover -s tests -v
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,27 +36,46 @@ def param_sector(flash_id=bytes.fromhex("2ca40832a1000000")):
 class FakeTransport:
     """Simulates the firmware side of the magic-LBA protocol."""
 
-    def __init__(self, signature=True, para=True):
+    def __init__(self, signature=True, para=True, intercept_write=True):
         self.calls = []  # (command, lba, data_out)
         self.signature = signature
         self.para = para
+        self.intercept_write = intercept_write
         self.written = False
-        self._handshake_count = 0
+        self._handshake_idx = 0
+        self._closing_remaining = 0
+        self.disk = {
+            smi.TRIGGER_LBA: b"\xAA" * 512,
+            smi.PARAM_LBA: b"\xBB" * 512,
+        }
 
     def ata(self, command, lba, data_out=None):
         self.calls.append((command, lba, data_out))
         if command == smi.ATA_WRITE_SECTORS:
-            self.written = True
+            unlocked = self._handshake_idx == len(smi.HANDSHAKE_LBAS)
+            self._handshake_idx = 0
+            if unlocked and self.intercept_write:
+                self.written = True
+                self._closing_remaining = 1 + len(smi.CLOSING_LBAS)
+            else:
+                self.disk[lba] = data_out
+                if unlocked:
+                    self.written = True
+                    self._closing_remaining = 1 + len(smi.CLOSING_LBAS)
             return b""
         # Reads
-        if not self.written:
-            self._handshake_count += 1
-            if self._handshake_count == 7:
+        if self._closing_remaining > 0:
+            self._closing_remaining -= 1
+            if self._closing_remaining == len(smi.CLOSING_LBAS) and lba == smi.PARAM_LBA and self.para:
+                return param_sector()
+            return bytes(512)
+        if self._handshake_idx < len(smi.HANDSHAKE_LBAS) and lba == smi.HANDSHAKE_LBAS[self._handshake_idx]:
+            self._handshake_idx += 1
+            if self._handshake_idx == len(smi.HANDSHAKE_LBAS):
                 return handshake_sector() if self.signature else bytes(512)
             return bytes(512)
-        if lba == smi.PARAM_LBA and self.para:
-            return param_sector()
-        return bytes(512)
+        self._handshake_idx = 0
+        return self.disk.get(lba, bytes(512))
 
     @property
     def writes(self):
@@ -170,6 +190,50 @@ class TestFullRun(unittest.TestCase):
             after_write=lambda: events.append("after"),
         )
         self.assertEqual(events, ["before", "after"])
+
+
+class TestBackupAndVerify(unittest.TestCase):
+    def test_backup_before_handshake_and_sgio_verify_unchanged(self):
+        fake = FakeTransport(intercept_write=True)
+        with tempfile.TemporaryDirectory() as td:
+            backup = smi.backup_sectors(fake, "/dev/sda", td, log=lambda *_: None)
+            self.assertEqual(backup.originals[smi.TRIGGER_LBA], b"\xAA" * 512)
+            self.assertEqual(backup.originals[smi.PARAM_LBA], b"\xBB" * 512)
+            reader = smi.SmiFlashIdReader(fake, log=lambda *_: None)
+            verified = []
+            result = reader.run(
+                yes_write=True,
+                after_write=lambda: verified.append(
+                    smi.verify_trigger_sector(
+                        fake, "/dev/sda", backup, restore=False, log=lambda *_: None
+                    )
+                ),
+            )
+            self.assertEqual(result.flash_id.hex(), "2ca40832a1000000")
+            self.assertEqual(verified, [True])
+            # Verify no extra I/O occurred between handshake step 7 and WRITE 0x789.
+            seq = [(c, l) for c, l, _ in fake.calls[2:10]]
+            self.assertEqual(
+                seq,
+                [(0x20, lba) for lba in smi.HANDSHAKE_LBAS] + [(0x30, smi.TRIGGER_LBA)],
+            )
+
+    def test_verify_detects_changed_and_restores_via_sgio(self):
+        fake = FakeTransport(intercept_write=False)
+        with tempfile.TemporaryDirectory() as td:
+            backup = smi.backup_sectors(fake, "/dev/sda", td, log=lambda *_: None)
+            reader = smi.SmiFlashIdReader(fake, log=lambda *_: None)
+            restored = []
+            reader.run(
+                yes_write=True,
+                after_write=lambda: restored.append(
+                    smi.verify_trigger_sector(
+                        fake, "/dev/sda", backup, restore=True, log=lambda *_: None
+                    )
+                ),
+            )
+            self.assertEqual(restored, [True])
+            self.assertEqual(fake.disk[smi.TRIGGER_LBA], b"\xAA" * 512)
 
 
 class TestDecode(unittest.TestCase):

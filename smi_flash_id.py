@@ -26,10 +26,12 @@ opcode and no sg3-utils dependency.
 Safety model:
   * Default mode is read-only: only the seven handshake reads run.
   * The write stage requires an explicit --yes-write.
+  * Original sectors at LBA 0x789 and 0x55aa are backed up via direct SG_IO
+    reads BEFORE the handshake so no extra I/O interrupts handshake -> write.
   * Before any write, the seventh handshake sector must contain an ISP2 or
     SM2259 signature; otherwise the tool aborts without writing.
-  * The original sectors at LBA 0x789 and 0x55aa are backed up first, and
-    LBA 0x789 is re-read and compared afterwards.
+  * After the closing reads exit vendor mode, LBA 0x789 is re-read via direct
+    SG_IO (bypassing the Linux page cache) and compared byte-for-byte.
 
 MIT License.  See README.md for risks and tested hardware.
 """
@@ -48,6 +50,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
+
+__version__ = "0.1.0"
 
 SECTOR_SIZE = 512
 HANDSHAKE_LBAS = (0x0001, 0x55AA, 0x00AA, 0xAA00, 0x0055, 0x5500, 0x55AA)
@@ -323,6 +327,13 @@ class SmiFlashIdReader:
         before_write: Optional[Callable[[], None]] = None,
         after_write: Optional[Callable[[], None]] = None,
     ) -> Result:
+        """Run the handshake, and optionally the write-trigger & param read.
+
+        Note: do NOT issue disk I/O to the target device inside ``before_write``;
+        intervening reads/writes between handshake step 7 and the trigger write
+        can exit the controller's unlocked state.  Perform backups before
+        calling ``run()``.
+        """
         sector = self.handshake()
         ok = check_signature(sector)
         result = Result(handshake_sector=sector, signature_ok=ok)
@@ -422,49 +433,65 @@ class Backup:
     originals: dict = field(default_factory=dict)  # lba -> bytes
 
 
-def backup_sectors(fd: int, device: str, backup_dir: str) -> Backup:
+def backup_sectors(
+    transport, device: str, backup_dir: str, log: Callable[[str], None] = print
+) -> Backup:
+    """Back up TRIGGER_LBA and PARAM_LBA via direct SG_IO reads BEFORE handshake."""
     os.makedirs(backup_dir, exist_ok=True)
     dev_name = os.path.basename(os.path.realpath(device)) or "device"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = Backup()
     for lba in (TRIGGER_LBA, PARAM_LBA):
-        data = os.pread(fd, SECTOR_SIZE, lba * SECTOR_SIZE)
+        data = transport.ata(ATA_READ_SECTORS, lba)
         if len(data) != SECTOR_SIZE:
-            raise SmiError(f"backup pread at LBA 0x{lba:06x} returned {len(data)} bytes")
+            raise SmiError(f"backup SG_IO read at LBA 0x{lba:06x} returned {len(data)} bytes")
         path = os.path.join(backup_dir, f"{dev_name}_lba{lba:04x}_{stamp}.bin")
         with open(path, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         backup.paths[lba] = path
         backup.originals[lba] = data
-        print(f"[backup] LBA 0x{lba:06x} -> {path}")
+        log(f"[backup] LBA 0x{lba:06x} -> {path}")
     return backup
 
 
-def verify_trigger_sector(fd: int, device: str, backup: Backup, restore: bool) -> None:
-    now = os.pread(fd, SECTOR_SIZE, TRIGGER_LBA * SECTOR_SIZE)
+def verify_trigger_sector(
+    transport,
+    device: str,
+    backup: Backup,
+    restore: bool,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Re-read TRIGGER_LBA via direct SG_IO (bypassing page cache) and compare.
+
+    Returns True if unchanged (or successfully restored), False otherwise.
+    """
+    now = transport.ata(ATA_READ_SECTORS, TRIGGER_LBA)
     original = backup.originals[TRIGGER_LBA]
     if now == original:
-        print(f"[verify] LBA {TRIGGER_LBA} (0x{TRIGGER_LBA:04x}): UNCHANGED")
-        return
-    print(
+        log(f"[verify] LBA {TRIGGER_LBA} (0x{TRIGGER_LBA:04x}): UNCHANGED")
+        return True
+    log(
         f"[verify] WARNING: LBA {TRIGGER_LBA} (0x{TRIGGER_LBA:04x}): CHANGED!\n"
         f"  The firmware did not intercept the trigger write.\n"
         f"  Backup: {backup.paths[TRIGGER_LBA]}"
     )
     if restore:
-        os.pwrite(fd, original, TRIGGER_LBA * SECTOR_SIZE)
-        os.fsync(fd)
-        again = os.pread(fd, SECTOR_SIZE, TRIGGER_LBA * SECTOR_SIZE)
-        print(
+        transport.ata(ATA_WRITE_SECTORS, TRIGGER_LBA, original)
+        again = transport.ata(ATA_READ_SECTORS, TRIGGER_LBA)
+        ok = again == original
+        log(
             "[restore] "
-            + ("restored and verified." if again == original else "RESTORE FAILED; verify manually!")
+            + ("restored and verified." if ok else "RESTORE FAILED; verify manually!")
         )
-    else:
-        print(
-            "  To restore manually:\n"
-            f"    dd if={backup.paths[TRIGGER_LBA]} of={device} "
-            f"bs=512 seek={TRIGGER_LBA} count=1 conv=notrunc,fsync"
-        )
+        return ok
+    log(
+        "  To restore manually:\n"
+        f"    dd if={backup.paths[TRIGGER_LBA]} of={device} "
+        f"bs=512 seek={TRIGGER_LBA} count=1 conv=notrunc,fsync"
+    )
+    return False
 
 
 def parse_args(argv=None):
@@ -484,6 +511,9 @@ def parse_args(argv=None):
             "Other firmware may behave differently; read README.md first."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version", action="version", version="%(prog)s " + __version__
     )
     parser.add_argument("device", help="block device, e.g. /dev/sda (whole disk, not a partition)")
     parser.add_argument(
@@ -558,21 +588,22 @@ def main(argv=None) -> int:
         print(f"error: cannot open {device}: {exc}{hint}", file=sys.stderr)
         return 2
 
-    backup_holder: dict = {}
-
-    def before_write():
-        backup_holder["backup"] = backup_sectors(fd, device, args.backup_dir)
+    transport = SgIoTransport(fd, timeout_ms=args.timeout_ms)
+    backup: Optional[Backup] = None
 
     def after_write():
-        backup = backup_holder.get("backup")
         if backup is not None:
-            verify_trigger_sector(fd, device, backup, args.restore_if_changed)
+            verify_trigger_sector(transport, device, backup, args.restore_if_changed)
 
     try:
-        reader = SmiFlashIdReader(SgIoTransport(fd, timeout_ms=args.timeout_ms))
+        # Back up original sectors BEFORE handshake so no extra I/O sits
+        # between handshake step 7 and WRITE 0x789.
+        if args.yes_write:
+            backup = backup_sectors(transport, device, args.backup_dir)
+
+        reader = SmiFlashIdReader(transport)
         result = reader.run(
             yes_write=args.yes_write,
-            before_write=before_write if args.yes_write else None,
             after_write=after_write if args.yes_write else None,
         )
     except SmiError as exc:

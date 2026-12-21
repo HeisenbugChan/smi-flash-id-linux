@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smi-flash-id-linux"
+version = "0.1.0"
+description = "Read real NAND Flash ID from Silicon Motion SATA SSDs on Linux via SG_IO"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+
+[project.scripts]
+smi-flash-id = "smi_flash_id:main"
+
+[tool.setuptools]
+py-modules = ["smi_flash_id"]
