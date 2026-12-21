@@ -4,10 +4,10 @@
   在纯 Linux 下通过 <code>SG_IO</code> 读取慧荣 SM2259XT/XT2 SATA SSD 的真 NAND Flash ID（纯标准库，零依赖）。
 </p>
 
+<p align="center">简体中文 | <a href="README.en.md">English</a></p>
+
 <p align="center">
-  <a href="https://github.com/HeisenbugChan/smi-flash-id-linux/actions/workflows/ci.yml">
-    <img src="https://github.com/HeisenbugChan/smi-flash-id-linux/actions/workflows/ci.yml/badge.svg" alt="CI" />
-  </a>
+  <a href="https://github.com/HeisenbugChan/smi-flash-id-linux/actions/workflows/ci.yml"><img src="https://github.com/HeisenbugChan/smi-flash-id-linux/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/python-3.8%2B-3776ab?style=flat" alt="Python 3.8+" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat" alt="MIT License" />
 </p>
